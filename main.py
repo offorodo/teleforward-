@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
+from telethon.errors.common import TypeNotFoundError
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.types import ChatInviteAlready
 
@@ -12,9 +13,12 @@ DST = int(os.environ["DEST"])                      # private channel id, e.g. -1
 DELAY = float(os.environ.get("DELAY", "4"))        # seconds between sends
 RECHECK = float(os.environ.get("RECHECK", "30"))   # minutes between re-checks
 SEED = os.environ.get("SOURCE", "")                # optional starting channel(s)
+CHUNK = 100                                        # message ids fetched per request
 
 channels = {}          # name -> last processed message id
 titles = {}            # name -> channel title (for display)
+skipped = {}           # name -> ids Telethon could not read yet (retried every pass)
+seen = set()           # keys of FLAC files already in the destination
 sent = 0
 wake = None            # asyncio.Event, created inside run()
 client = None
@@ -79,6 +83,72 @@ def keys(m):
     return {("id", d.id), ("ns", fname(d).lower(), d.size)}
 
 
+# ---- reading messages in a way that survives Telegram layer changes -------------------
+# If Telegram sends a message type this Telethon version doesn't know, the whole batch
+# fails with TypeNotFoundError. We fetch by id, and on failure split the batch in halves
+# until the unreadable message is isolated; it is skipped now and retried on later passes.
+
+async def fetch(src, ids):
+    while True:
+        try:
+            res = await client.get_messages(src, ids=ids)
+            return [m for m in res if m], []
+        except FloodWaitError as fw:
+            await asyncio.sleep(fw.seconds + 5)
+        except TypeNotFoundError:
+            if len(ids) == 1:
+                return [], list(ids)
+            h = len(ids) // 2
+            a, ba = await fetch(src, ids[:h])
+            b, bb = await fetch(src, ids[h:])
+            return a + b, ba + bb
+
+
+async def top_id(src):
+    for off in range(6):
+        try:
+            ms = await client.get_messages(src, limit=1, add_offset=off)
+            return (ms[0].id + off) if ms else 0
+        except TypeNotFoundError:
+            continue
+    raise RuntimeError("could not read the newest messages of this channel")
+
+
+async def scan(src, name, start=0):
+    """Yield readable messages with id > start, oldest first. Records unreadable ids."""
+    top = await top_id(src)
+    i = start + 1
+    while i <= top:
+        ids = list(range(i, min(i + CHUNK, top + 1)))
+        ms, bad = await fetch(src, ids)
+        if bad and name:
+            skipped.setdefault(name, set()).update(bad)
+        for m in ms:
+            yield m
+        i += CHUNK
+        await asyncio.sleep(0.3)
+    scan.last_top = top
+
+
+async def handle(m):
+    """Copy one message if it is a new FLAC file."""
+    global sent
+    if not is_flac(m) or (keys(m) & seen):
+        return
+    while True:
+        try:
+            await client.send_message(dst_entity, m)
+            break
+        except FloodWaitError as fw:
+            await asyncio.sleep(fw.seconds + 5)
+    seen.update(keys(m))
+    sent += 1
+    await asyncio.sleep(DELAY)
+
+
+dst_entity = None
+
+
 def apply_cmd(text):
     """Replay helper: apply /add or /remove (list numbers are ignored here)."""
     parts = text.split()
@@ -120,12 +190,12 @@ async def reply_long(e, text):
 
 
 async def run():
-    global sent, wake, client
+    global sent, wake, client, dst_entity
     wake = asyncio.Event()
     c = client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await c.start()
     await c.get_dialogs()
-    dst = await c.get_entity(DST)
+    dst_entity = dst = await c.get_entity(DST)
 
     for n in SEED.split():
         channels.setdefault(norm(n), 0)
@@ -133,10 +203,9 @@ async def run():
         if m.raw_text and m.raw_text.startswith("/"):
             apply_cmd(m.raw_text.strip())
 
-    seen = set()
-    async for m in c.iter_messages(dst):
+    async for m in scan(dst, None):                          # what is already copied
         if is_flac(m):
-            seen |= keys(m)
+            seen.update(keys(m))
     print("channels:", list(channels), "| already in destination:", len(seen), flush=True)
 
     pick, srclist, pending = [], [], set()
@@ -174,7 +243,10 @@ async def run():
         elif word in ("/list", "/status"):
             srclist[:] = list(channels)
             rows = [f"{i}. {label(n)}" for i, n in enumerate(srclist, 1)] or ["(none)"]
-            extra = f"\n\nSent this session: {sent}" if word == "/status" else ""
+            extra = ""
+            if word == "/status":
+                bad = sum(len(v) for v in skipped.values())
+                extra = f"\n\nSent this session: {sent}\nUnreadable messages waiting for retry: {bad}"
             await reply_long(e, "Copying from:\n" + "\n".join(rows) + extra)
         elif word == "/add":
             names, bad, conv = expand(raw, pick)
@@ -197,6 +269,7 @@ async def run():
             names, bad, conv = expand(raw, srclist)
             for n in names:
                 channels.pop(n, None)
+                skipped.pop(n, None)
             await record("/remove", conv)
             await e.reply("Removed: " + (", ".join(label(n) for n in names) or "nothing"))
         else:
@@ -207,25 +280,24 @@ async def run():
         for name in list(channels):
             try:
                 src = await resolve(name)
-                newlast = channels.get(name, 0)
-                async for m in c.iter_messages(src, reverse=True, min_id=newlast):
+                # 1) retry messages that were unreadable on earlier passes
+                old = sorted(skipped.get(name, ()))
+                for k in range(0, len(old), CHUNK):
+                    ms, bad = await fetch(src, old[k:k + CHUNK])
+                    skipped[name] = (skipped.get(name, set()) - set(old[k:k + CHUNK])) | set(bad)
+                    for m in ms:
+                        await handle(m)
+                # 2) read everything new since the last pass
+                start = channels.get(name, 0)
+                scan.last_top = start
+                async for m in scan(src, name, start):
                     if name not in channels:                  # removed mid-run
                         break
-                    newlast = max(newlast, m.id)
-                    if not is_flac(m) or (keys(m) & seen):
-                        continue
-                    while True:
-                        try:
-                            await c.send_message(dst, m)
-                            break
-                        except FloodWaitError as fw:
-                            await asyncio.sleep(fw.seconds + 5)
-                    seen |= keys(m)
-                    sent += 1
-                    await asyncio.sleep(DELAY)
+                    await handle(m)
                 if name in channels:
-                    channels[name] = newlast
-                print("finished pass:", label(name), flush=True)
+                    channels[name] = max(start, scan.last_top)
+                print("finished pass:", label(name),
+                      "| unreadable:", len(skipped.get(name, ())), flush=True)
             except Exception as ex:
                 print("error on", label(name), type(ex).__name__, ex, flush=True)
         try:
