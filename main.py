@@ -3,6 +3,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.types import ChatInviteAlready
 
 API_ID = int(os.environ["API_ID"]); API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION"]
@@ -14,12 +16,44 @@ SEED = os.environ.get("SOURCE", "")                # optional starting channel(s
 channels = {}          # name -> last processed message id
 sent = 0
 wake = None            # asyncio.Event, created inside run()
+client = None
 
 
 def norm(x):
-    x = x.strip().lower()
-    x = re.sub(r"^(https?://)?(t\.me/|telegram\.me/)", "", x)
-    return x.lstrip("@").split("/")[0]
+    """Accepts @username, t.me/username, invite links (t.me/+HASH, t.me/joinchat/HASH),
+    post links of private channels (t.me/c/ID/123) or numeric ids (-100...)."""
+    x = x.strip()
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/(?:joinchat/|\+)([A-Za-z0-9_-]+)", x, re.I)
+    if m:
+        return "+" + m.group(1)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)", x, re.I)
+    if m:
+        return "-100" + m.group(1)
+    x = re.sub(r"^(https?://)?(t\.me/|telegram\.me/)", "", x, flags=re.I)
+    x = x.lstrip("@").split("/")[0]
+    return x if re.fullmatch(r"-?\d+", x) else x.lower()
+
+
+def label(n):
+    return n if (n.startswith("+") or re.fullmatch(r"-?\d+", n)) else "@" + n
+
+
+async def resolve(name):
+    c = client
+    if name.startswith("+"):                       # private invite link
+        h = name[1:]
+        info = await c(CheckChatInviteRequest(h))
+        if isinstance(info, ChatInviteAlready):
+            return info.chat
+        r = await c(ImportChatInviteRequest(h))    # joins the channel
+        return r.chats[0]
+    if re.fullmatch(r"-?\d+", name):               # numeric id (you must be a member)
+        try:
+            return await c.get_entity(int(name))
+        except ValueError:
+            await c.get_dialogs()
+            return await c.get_entity(int(name))
+    return await c.get_entity(name)                # public username
 
 
 def fname(d):
@@ -56,9 +90,9 @@ def apply_cmd(text):
 
 
 async def run():
-    global sent, wake
+    global sent, wake, client
     wake = asyncio.Event()
-    c = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+    c = client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await c.start()
     await c.get_dialogs()
     dst = await c.get_entity(DST)
@@ -81,34 +115,31 @@ async def run():
         if not t.startswith("/"):
             return
         if t.split()[0].lower() in ("/list", "/status"):
-            lst = "\n".join(f"• @{n}" for n in channels) or "(none)"
+            lst = "\n".join(f"• {label(n)}" for n in channels) or "(none)"
             extra = f"\nSent this session: {sent}" if t.lower().startswith("/status") else ""
             await e.reply(f"Channels:\n{lst}{extra}")
             return
         action, names = apply_cmd(t)
         if action == "add":
-            ok = []
+            lines = []
             for n in names:
                 try:
-                    await c.get_entity(n)
-                    ok.append(n)
-                except Exception:
+                    ent = await resolve(n)
+                    lines.append(f"Added: {getattr(ent, 'title', label(n))}")
+                except Exception as ex:
                     channels.pop(n, None)
-            bad = set(names) - set(ok)
-            msg = f"Added: {', '.join('@' + n for n in ok) or 'none'}"
-            if bad:
-                msg += f"\nCould not find: {', '.join(bad)}"
-            await e.reply(msg)
+                    lines.append(f"Could not add {label(n)}: {type(ex).__name__}")
+            await e.reply("\n".join(lines) or "Usage: /add @channel | invite link | -100id")
             wake.set()
         elif action == "remove":
-            await e.reply(f"Removed: {', '.join('@' + n for n in names)}")
+            await e.reply(f"Removed: {', '.join(label(n) for n in names)}")
         else:
-            await e.reply("Commands: /add @ch, /remove @ch, /list, /status")
+            await e.reply("Commands: /add <channel>, /remove <channel>, /list, /status")
 
     while True:
         for name in list(channels):
             try:
-                src = await c.get_entity(name)
+                src = await resolve(name)
                 newlast = channels.get(name, 0)
                 async for m in c.iter_messages(src, reverse=True, min_id=newlast):
                     if name not in channels:                  # removed mid-run
@@ -127,9 +158,9 @@ async def run():
                     await asyncio.sleep(DELAY)
                 if name in channels:
                     channels[name] = newlast
-                print("finished pass:", name, flush=True)
+                print("finished pass:", label(name), flush=True)
             except Exception as ex:
-                print("error on", name, ex, flush=True)
+                print("error on", label(name), type(ex).__name__, ex, flush=True)
         try:
             await asyncio.wait_for(wake.wait(), RECHECK * 60)
         except asyncio.TimeoutError:
