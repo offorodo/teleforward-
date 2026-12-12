@@ -14,14 +14,15 @@ RECHECK = float(os.environ.get("RECHECK", "30"))   # minutes between re-checks
 SEED = os.environ.get("SOURCE", "")                # optional starting channel(s)
 
 channels = {}          # name -> last processed message id
+titles = {}            # name -> channel title (for display)
 sent = 0
 wake = None            # asyncio.Event, created inside run()
 client = None
 
 
 def norm(x):
-    """Accepts @username, t.me/username, invite links (t.me/+HASH, t.me/joinchat/HASH),
-    post links of private channels (t.me/c/ID/123) or numeric ids (-100...)."""
+    """@username, t.me links, invite links, post links of private channels,
+    numeric ids (-100...) or a small list number (returned as 'idx:N')."""
     x = x.strip()
     m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/(?:joinchat/|\+)([A-Za-z0-9_-]+)", x, re.I)
     if m:
@@ -29,12 +30,16 @@ def norm(x):
     m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)", x, re.I)
     if m:
         return "-100" + m.group(1)
+    if re.fullmatch(r"\d{1,5}", x):
+        return "idx:" + x
     x = re.sub(r"^(https?://)?(t\.me/|telegram\.me/)", "", x, flags=re.I)
     x = x.lstrip("@").split("/")[0]
-    return x if re.fullmatch(r"-?\d+", x) else x.lower()
+    return x if re.fullmatch(r"-?\d{6,}", x) else x.lower()
 
 
 def label(n):
+    if n in titles:
+        return titles[n]
     return n if (n.startswith("+") or re.fullmatch(r"-?\d+", n)) else "@" + n
 
 
@@ -44,16 +49,19 @@ async def resolve(name):
         h = name[1:]
         info = await c(CheckChatInviteRequest(h))
         if isinstance(info, ChatInviteAlready):
-            return info.chat
-        r = await c(ImportChatInviteRequest(h))    # joins the channel
-        return r.chats[0]
-    if re.fullmatch(r"-?\d+", name):               # numeric id (you must be a member)
+            ent = info.chat
+        else:
+            ent = (await c(ImportChatInviteRequest(h))).chats[0]
+    elif re.fullmatch(r"-?\d+", name):             # numeric id (you must be a member)
         try:
-            return await c.get_entity(int(name))
+            ent = await c.get_entity(int(name))
         except ValueError:
             await c.get_dialogs()
-            return await c.get_entity(int(name))
-    return await c.get_entity(name)                # public username
+            ent = await c.get_entity(int(name))
+    else:                                          # public username
+        ent = await c.get_entity(name)
+    titles[name] = getattr(ent, "title", name)
+    return ent
 
 
 def fname(d):
@@ -72,21 +80,43 @@ def keys(m):
 
 
 def apply_cmd(text):
-    """Apply /add or /remove; returns (action, names)."""
+    """Replay helper: apply /add or /remove (list numbers are ignored here)."""
     parts = text.split()
     if not parts:
-        return None, []
+        return
     cmd = parts[0].lower().split("@")[0]
-    names = [norm(p) for p in parts[1:] if norm(p)]
+    names = [norm(p) for p in parts[1:] if norm(p) and not norm(p).startswith("idx:")]
     if cmd == "/add":
         for n in names:
             channels.setdefault(n, 0)
-        return "add", names
-    if cmd == "/remove":
+    elif cmd == "/remove":
         for n in names:
             channels.pop(n, None)
-        return "remove", names
-    return None, []
+
+
+def expand(names, table):
+    """Turn 'idx:N' tokens into real names using the last shown list."""
+    out, bad, converted = [], [], []
+    for n in names:
+        if n.startswith("idx:"):
+            i = int(n[4:])
+            if 1 <= i <= len(table):
+                out.append(table[i - 1]); converted.append(table[i - 1])
+            else:
+                bad.append(str(i))
+        else:
+            out.append(n)
+    return out, bad, converted
+
+
+async def reply_long(e, text):
+    chunk = ""
+    for line in text.split("\n"):
+        if len(chunk) + len(line) > 3500:
+            await e.reply(chunk); chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await e.reply(chunk)
 
 
 async def run():
@@ -109,32 +139,69 @@ async def run():
             seen |= keys(m)
     print("channels:", list(channels), "| already in destination:", len(seen), flush=True)
 
+    pick, srclist, pending = [], [], set()
+
+    async def record(cmd, names):
+        # saves a replayable command (real channel id) so the list survives restarts
+        for n in names:
+            t = f"{cmd} {n}"
+            pending.add(t)
+            await c.send_message("me", t)
+
     @c.on(events.NewMessage(chats="me"))
     async def on_cmd(e):
         t = (e.raw_text or "").strip()
         if not t.startswith("/"):
             return
-        if t.split()[0].lower() in ("/list", "/status"):
-            lst = "\n".join(f"• {label(n)}" for n in channels) or "(none)"
-            extra = f"\nSent this session: {sent}" if t.lower().startswith("/status") else ""
-            await e.reply(f"Channels:\n{lst}{extra}")
-            return
-        action, names = apply_cmd(t)
-        if action == "add":
-            lines = []
+        if t in pending:                       # our own record message
+            pending.discard(t); return
+        parts = t.split()
+        word = parts[0].lower().split("@")[0]
+        raw = [norm(p) for p in parts[1:] if norm(p)]
+
+        if word == "/channels":
+            pick.clear(); rows = []
+            async for d in c.iter_dialogs():
+                if d.is_channel and getattr(d.entity, "broadcast", False) and d.id != DST:
+                    pick.append(str(d.id)); titles[str(d.id)] = d.name
+                    mark = "  ✅" if str(d.id) in channels else ""
+                    rows.append(f"{len(pick)}. {d.name}{mark}")
+            if not rows:
+                await e.reply("No channels found. Join the channel in Telegram first.")
+                return
+            await reply_long(e, "Your channels (✅ = already copying):\n" + "\n".join(rows)
+                             + "\n\nChoose with: /add 3   or   /add 1 4 7")
+        elif word in ("/list", "/status"):
+            srclist[:] = list(channels)
+            rows = [f"{i}. {label(n)}" for i, n in enumerate(srclist, 1)] or ["(none)"]
+            extra = f"\n\nSent this session: {sent}" if word == "/status" else ""
+            await reply_long(e, "Copying from:\n" + "\n".join(rows) + extra)
+        elif word == "/add":
+            names, bad, conv = expand(raw, pick)
+            if raw and not pick and any(n.startswith("idx:") for n in raw):
+                await e.reply("Send /channels first, then /add <number>."); return
+            lines, done = [], []
             for n in names:
+                channels.setdefault(n, 0)
                 try:
-                    ent = await resolve(n)
-                    lines.append(f"Added: {getattr(ent, 'title', label(n))}")
+                    await resolve(n)
+                    lines.append(f"Added: {label(n)}"); done.append(n)
                 except Exception as ex:
                     channels.pop(n, None)
                     lines.append(f"Could not add {label(n)}: {type(ex).__name__}")
-            await e.reply("\n".join(lines) or "Usage: /add @channel | invite link | -100id")
+            lines += [f"No channel number {b} in the list" for b in bad]
+            await record("/add", [n for n in conv if n in done])
+            await e.reply("\n".join(lines) or "Usage: /channels, then /add <number>")
             wake.set()
-        elif action == "remove":
-            await e.reply(f"Removed: {', '.join(label(n) for n in names)}")
+        elif word == "/remove":
+            names, bad, conv = expand(raw, srclist)
+            for n in names:
+                channels.pop(n, None)
+            await record("/remove", conv)
+            await e.reply("Removed: " + (", ".join(label(n) for n in names) or "nothing"))
         else:
-            await e.reply("Commands: /add <channel>, /remove <channel>, /list, /status")
+            await e.reply("Commands:\n/channels - show channels you joined\n/add <number or link>\n"
+                          "/list - channels being copied\n/remove <number>\n/status")
 
     while True:
         for name in list(channels):
