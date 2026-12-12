@@ -2,7 +2,7 @@ import os, re, asyncio, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, AuthKeyDuplicatedError
 from telethon.errors.common import TypeNotFoundError
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.types import ChatInviteAlready
@@ -14,6 +14,7 @@ DELAY = float(os.environ.get("DELAY", "4"))        # seconds between sends
 RECHECK = float(os.environ.get("RECHECK", "30"))   # minutes between re-checks
 SEED = os.environ.get("SOURCE", "")                # optional starting channel(s)
 CHUNK = 100                                        # message ids fetched per request
+STARTUP_WAIT = float(os.environ.get("STARTUP_WAIT", "75"))  # lets the old instance stop first
 
 channels = {}          # name -> last processed message id
 titles = {}            # name -> channel title (for display)
@@ -192,8 +193,15 @@ async def reply_long(e, text):
 async def run():
     global sent, wake, client, dst_entity
     wake = asyncio.Event()
+    # During a Render deploy the old and new instance overlap for a short time. Two instances
+    # using the same Telegram session at once permanently kills the session, so wait first.
+    await asyncio.sleep(STARTUP_WAIT)
     c = client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
-    await c.start()
+    try:
+        await c.start()
+    except AuthKeyDuplicatedError:
+        print('SESSION DEAD: it was used by two places at once. Generate a new session string.', flush=True)
+        return
     await c.get_dialogs()
     dst_entity = dst = await c.get_entity(DST)
 
